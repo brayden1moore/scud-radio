@@ -439,6 +439,50 @@ def _update_tuning(now, active_name, can_draw):
     if can_draw and active_name == name and (changed or tuning['state'] == 'tuning'):
         push_status_strip(name)                        # 'tuning' redraws each tick to count the dots
 
+# ---- keep the station playing ----
+# mpv runs with --idle, so when a stream ends (the server drops the
+# connection, wifi blips, an HLS playlist stalls) it just goes quiet and stays
+# that way. Watch it, and reload the station if it's been down a few seconds.
+want_audio = False      # a station should be playing (False after AirPlay / sleep stops mpv)
+_watch = {'next': 0.0, 'down_since': None, 'retries': 0, 'last_reload': 0.0}
+
+def _watch_playback(now):
+    _watch['next'] = now + 2
+    name = stream
+    if not want_audio or not name or tuning['state'] == 'tuning':
+        _watch['down_since'] = None
+        return
+    if mpv_process.poll() is not None:
+        logging.error('MPV EXITED (code %s): restarting the radio service', mpv_process.returncode)
+        _watch['next'] = now + 60
+        _bg(['sudo', 'systemctl', 'restart', 'radio.service'])
+        return
+    url = (streams.get(name) or {}).get('streamLink')
+    if not url:
+        return
+    idle = mpv_get('idle-active')
+    path = mpv_get('path')
+    playing = mpv_get('core-idle') is False and path == url
+    if playing:
+        _watch['down_since'] = None
+        if _watch['retries'] and now - _watch['last_reload'] > 60:
+            _watch['retries'] = 0                     # it's been fine for a minute
+        return
+    if _watch['down_since'] is None:
+        _watch['down_since'] = now
+        return
+    down = now - _watch['down_since']
+    ended = bool(idle) or path != url
+    grace = 4 if ended else 15                        # ended: reload soon; buffering: give it a moment
+    wait = min(60, 5 * 2 ** min(_watch['retries'], 4))  # 5, 10, 20, 40, 60 s between tries
+    if down >= grace and now - _watch['last_reload'] >= wait:
+        logging.warning('STREAM DOWN %.0fs on %s (ended=%s): reloading, try %d',
+                        down, name, ended, _watch['retries'] + 1)
+        send_mpv_command({"command": ["loadfile", url, "replace"]})
+        _watch['last_reload'] = now
+        _watch['retries'] += 1
+        _watch['down_since'] = now
+
 SUMMARY_URL = 'https://one.radio/summary'
 LOGO_SIZES = ['25', '60', '96', '216','320']  
  
@@ -575,7 +619,9 @@ def pause(show_icon=False):
 
 
 def play(name, toggled=False):
-    global play_status, stream, first_boot, currently_displaying
+    global play_status, stream, first_boot, currently_displaying, want_audio
+    want_audio = True
+    _watch.update(down_since=None, retries=0)
     if not toggled and airplay_drop():
         currently_displaying = 'everything'
     play_status = 'play'
@@ -1992,8 +2038,9 @@ def airplay_drop():
     return True
 
 def _airplay_enter():
-    global currently_displaying, last_input_time, seek_overlay_name, readied_stream
+    global currently_displaying, last_input_time, seek_overlay_name, readied_stream, want_audio
     logging.info('AIRPLAY START')
+    want_audio = False
     send_mpv_command({"command": ["stop"]})
     tuning['state'] = None
     seek_overlay_name = None
@@ -2299,7 +2346,8 @@ def set_sleep_timer(minutes):
     return minutes
 
 def _sleep_timer_fire():
-    global timer_slept, sleep_timer_until
+    global timer_slept, sleep_timer_until, want_audio
+    want_audio = False
     sleep_timer_until = 0.0
     logging.info('SLEEP TIMER: fading out')
     if airplay_drop():
@@ -2317,7 +2365,8 @@ def _sleep_timer_fire():
 def sleep_now():
     """The portal's Sleep button: like flipping the switch off (screen off, silent),
     but any knob or the portal's Wake brings it back, the same as after the sleep timer."""
-    global timer_slept, sleep_timer_until
+    global timer_slept, sleep_timer_until, want_audio
+    want_audio = False
     sleep_timer_until = 0.0
     logging.info('SLEEP NOW')
     airplay_drop()
@@ -3104,6 +3153,11 @@ mpv_process = Popen([
     "mpv",
     "--audio-buffer=1.0",     
     "--audio-samplerate=48000",
+    # ride out network hiccups instead of ending the stream
+    "--cache=yes",
+    "--demuxer-max-bytes=8MiB",
+    "--network-timeout=15",
+    "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=10",
     "--idle=yes",
     "--no-video",
     "--quiet",
@@ -3581,6 +3635,9 @@ try:
             if on_everything and minute != _last_clock_minute and not volume_overlay_showing and not seek_overlay_name:
                 _last_clock_minute = minute
                 push_panel(active_name)
+
+            if now >= _watch['next']:
+                _watch_playback(now)
 
             if tuning['state'] and now - last_tune_check > 0.3:
                 last_tune_check = now
